@@ -22,6 +22,9 @@ import (
 
 // Settings are HTTP/3 settings that apply to the underlying connection.
 type Settings struct {
+	// MaxFieldSectionSize is the peer's SETTINGS_MAX_FIELD_SECTION_SIZE value.
+	// It is nil if the peer didn't send this setting.
+	MaxFieldSectionSize *uint64
 	// Support for HTTP/3 datagrams (RFC 9297)
 	EnableDatagrams bool
 	// Extended CONNECT, RFC 9220

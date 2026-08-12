@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -773,5 +774,196 @@ func TestServerGracefulShutdown(t *testing.T) {
 		require.ErrorIs(t, err, context.Canceled)
 	case <-time.After(time.Second):
 		t.Fatal("timeout")
+	}
+}
+
+func TestNewRawServerConnWithOptionsRejectsNilSelector(t *testing.T) {
+	_, serverConn := newConnPair(t)
+	_, err := (&Server{}).NewRawServerConnWithOptions(serverConn, RawServerConnOptions{})
+	require.EqualError(t, err, "http3: SelectAdditionalSettings must not be nil")
+}
+
+func TestValidateAdditionalSettings(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		settings map[uint64]uint64
+		err      string
+	}{
+		{name: "valid", settings: map[uint64]uint64{0x22: 0x22}},
+		{name: "QPACK max table capacity", settings: map[uint64]uint64{0x1: 0}, err: "setting 0x1 is managed by HTTP/3"},
+		{name: "HTTP/2 reserved enable push", settings: map[uint64]uint64{0x2: 0}, err: "setting 0x2 is managed by HTTP/3"},
+		{name: "HTTP/2 reserved max concurrent streams", settings: map[uint64]uint64{0x3: 0}, err: "setting 0x3 is managed by HTTP/3"},
+		{name: "HTTP/2 reserved initial window size", settings: map[uint64]uint64{0x4: 0}, err: "setting 0x4 is managed by HTTP/3"},
+		{name: "HTTP/2 reserved max frame size", settings: map[uint64]uint64{0x5: 0}, err: "setting 0x5 is managed by HTTP/3"},
+		{name: "max field section size", settings: map[uint64]uint64{settingMaxFieldSectionSize: 0}, err: "setting 0x6 is managed by HTTP/3"},
+		{name: "QPACK blocked streams", settings: map[uint64]uint64{0x7: 0}, err: "setting 0x7 is managed by HTTP/3"},
+		{name: "extended connect", settings: map[uint64]uint64{settingExtendedConnect: 0}, err: "setting 0x8 is managed by HTTP/3"},
+		{name: "datagram", settings: map[uint64]uint64{settingDatagram: 0}, err: "setting 0x33 is managed by HTTP/3"},
+		{name: "large ID", settings: map[uint64]uint64{quicvarint.Max + 1: 0}, err: "setting ID 0x4000000000000000 exceeds the maximum QUIC variable-length integer"},
+		{name: "large value", settings: map[uint64]uint64{0x22: quicvarint.Max + 1}, err: "setting 0x22 value 0x4000000000000000 exceeds the maximum QUIC variable-length integer"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := validateAdditionalSettings(test.settings)
+			if test.err == "" {
+				require.NoError(t, err)
+			} else {
+				require.EqualError(t, err, test.err)
+			}
+		})
+	}
+}
+
+func TestNewRawServerConnWithOptionsSelectorError(t *testing.T) {
+	clientConn, serverConn := newConnPair(t)
+
+	const selectorErr = "sensitive selector failure"
+	var calls int
+	var gotSettings *Settings
+	rawServerConn, err := (&Server{}).NewRawServerConnWithOptions(
+		serverConn,
+		RawServerConnOptions{
+			SelectAdditionalSettings: func(settings *Settings) (map[uint64]uint64, error) {
+				calls++
+				gotSettings = settings
+				return nil, errors.New(selectorErr)
+			},
+		},
+	)
+	require.NoError(t, err)
+
+	(&Transport{AdditionalSettings: map[uint64]uint64{0x22: 0x22}}).NewRawClientConn(clientConn)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	str, err := serverConn.AcceptUniStream(ctx)
+	require.NoError(t, err)
+	rawServerConn.HandleUnidirectionalStream(str)
+
+	require.Equal(t, 1, calls)
+	require.Equal(t, map[uint64]uint64{0x22: 0x22}, gotSettings.Other)
+	select {
+	case <-rawServerConn.ReceivedSettings():
+		require.Equal(t, map[uint64]uint64{0x22: 0x22}, rawServerConn.Settings().Other)
+	default:
+		t.Fatal("peer settings readiness was not signaled")
+	}
+	<-rawServerConn.SettingsSent()
+	require.ErrorContains(t, rawServerConn.SettingsSendError(), "selecting additional settings failed")
+	select {
+	case <-clientConn.Context().Done():
+		err := context.Cause(clientConn.Context())
+		require.ErrorIs(t, err, &quic.ApplicationError{
+			Remote:    true,
+			ErrorCode: quic.ApplicationErrorCode(ErrCodeInternalError),
+		})
+		require.ErrorContains(t, err, "handling peer settings failed")
+		require.NotContains(t, err.Error(), selectorErr)
+	case <-time.After(time.Second):
+		t.Fatal("timeout waiting for connection close")
+	}
+}
+
+func TestNewRawServerConnWithOptionsSelectorGetsCompleteSettingsWithoutReservedValues(t *testing.T) {
+	clientConn, serverConn := newConnPair(t)
+	defer clientConn.CloseWithError(0, "")
+
+	var selected *Settings
+	rawServerConn, err := (&Server{}).NewRawServerConnWithOptions(
+		serverConn,
+		RawServerConnOptions{
+			SelectAdditionalSettings: func(settings *Settings) (map[uint64]uint64, error) {
+				selected = settings
+				return nil, nil
+			},
+		},
+	)
+	require.NoError(t, err)
+
+	b := quicvarint.Append(nil, streamTypeControlStream)
+	b = (&settingsFrame{
+		MaxFieldSectionSize: 1234,
+		Other: map[uint64]uint64{
+			0x21: 0xdead,
+			0x22: 0xbeef,
+			0x40: 0xcafe,
+		},
+	}).Append(b)
+	controlStr, err := clientConn.OpenUniStream()
+	require.NoError(t, err)
+	_, err = controlStr.Write(b)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	serverStr, err := serverConn.AcceptUniStream(ctx)
+	require.NoError(t, err)
+	rawServerConn.HandleUnidirectionalStream(serverStr)
+
+	require.NotNil(t, selected)
+	require.NotNil(t, selected.MaxFieldSectionSize)
+	require.EqualValues(t, 1234, *selected.MaxFieldSectionSize)
+	require.Equal(t, map[uint64]uint64{0x22: 0xbeef}, selected.Other)
+}
+
+func TestNewRawServerConnWithOptionsSelectorCannotMutatePublishedSettings(t *testing.T) {
+	clientConn, serverConn := newConnPair(t)
+	defer clientConn.CloseWithError(0, "")
+
+	rawServerConn, err := (&Server{}).NewRawServerConnWithOptions(
+		serverConn,
+		RawServerConnOptions{
+			SelectAdditionalSettings: func(settings *Settings) (map[uint64]uint64, error) {
+				settings.Other[0x22] = 0xdead
+				return map[uint64]uint64{0x23: 0x24}, nil
+			},
+		},
+	)
+	require.NoError(t, err)
+	(&Transport{AdditionalSettings: map[uint64]uint64{0x22: 0x22}}).NewRawClientConn(clientConn)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	str, err := serverConn.AcceptUniStream(ctx)
+	require.NoError(t, err)
+	rawServerConn.HandleUnidirectionalStream(str)
+	<-rawServerConn.ReceivedSettings()
+	require.EqualValues(t, 0x22, rawServerConn.Settings().Other[0x22])
+}
+
+func TestNewRawServerConnWithOptionsConcurrentSelections(t *testing.T) {
+	for _, value := range []uint64{1, 2} {
+		t.Run(fmt.Sprint(value), func(t *testing.T) {
+			t.Parallel()
+			clientConn, serverConn := newConnPair(t)
+			defer clientConn.CloseWithError(0, "")
+
+			rawServerConn, err := (&Server{}).NewRawServerConnWithOptions(
+				serverConn,
+				RawServerConnOptions{
+					SelectAdditionalSettings: func(settings *Settings) (map[uint64]uint64, error) {
+						return map[uint64]uint64{0x23: settings.Other[0x22] + 100}, nil
+					},
+				},
+			)
+			require.NoError(t, err)
+			rawClientConn := (&Transport{
+				AdditionalSettings: map[uint64]uint64{0x22: value},
+			}).NewRawClientConn(clientConn)
+
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			clientControlStr, err := serverConn.AcceptUniStream(ctx)
+			require.NoError(t, err)
+			rawServerConn.HandleUnidirectionalStream(clientControlStr)
+			serverControlStr, err := clientConn.AcceptUniStream(ctx)
+			require.NoError(t, err)
+			go rawClientConn.HandleUnidirectionalStream(serverControlStr)
+
+			select {
+			case <-rawClientConn.ReceivedSettings():
+				require.Equal(t, value+100, rawClientConn.Settings().Other[0x23])
+			case <-time.After(time.Second):
+				t.Fatal("timeout waiting for selected settings")
+			}
+		})
 	}
 }

@@ -114,6 +114,7 @@ func newClientConn(
 		enableDatagrams,
 		c.onStreamsEmpty,
 		c.handleControlStream,
+		nil,
 		qlogger,
 		c.logger,
 	)

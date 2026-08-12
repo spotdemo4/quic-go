@@ -169,3 +169,102 @@ func TestHTTPRawConn(t *testing.T) {
 		}
 	})
 }
+
+func TestHTTPRawConnNegotiatedServerSettings(t *testing.T) {
+	const (
+		peerSettingID     = 0x22
+		peerSettingValue  = 0x23
+		localSettingID    = 0x24
+		localSettingValue = 0x25
+	)
+
+	synctest.Test(t, func(t *testing.T) {
+		clientPacketConn, serverPacketConn, closeFn := newSimnetLink(t, 10*time.Millisecond)
+		defer closeFn(t)
+
+		ln, err := quic.ListenEarly(
+			serverPacketConn,
+			http3.ConfigureTLSConfig(getTLSConfig()),
+			getQuicConfig(nil),
+		)
+		require.NoError(t, err)
+		defer ln.Close()
+
+		rawServerConnChan := make(chan *http3.RawServerConn, 1)
+		selectorCalled := make(chan *http3.Settings, 1)
+		selectorCalls := 0
+		selected := map[uint64]uint64{localSettingID: localSettingValue}
+		errChan := make(chan error, 1)
+		go func() {
+			serverConn, err := ln.Accept(context.Background())
+			if err != nil {
+				errChan <- err
+				return
+			}
+			var rawServerConn *http3.RawServerConn
+			rawServerConn, err = (&http3.Server{}).NewRawServerConnWithOptions(
+				serverConn,
+				http3.RawServerConnOptions{
+					SelectAdditionalSettings: func(settings *http3.Settings) (map[uint64]uint64, error) {
+						selectorCalls++
+						select {
+						case <-rawServerConn.SettingsSent():
+							errChan <- fmt.Errorf("local settings completion published before selector returned")
+						default:
+						}
+						selectorCalled <- settings
+						return selected, nil
+					},
+				},
+			)
+			if err != nil {
+				errChan <- err
+				return
+			}
+			rawServerConnChan <- rawServerConn
+			str, err := serverConn.AcceptUniStream(context.Background())
+			if err != nil {
+				errChan <- err
+				return
+			}
+			rawServerConn.HandleUnidirectionalStream(str)
+			<-serverConn.Context().Done()
+			errChan <- nil
+		}()
+
+		clientConn, err := quic.Dial(
+			context.Background(),
+			clientPacketConn,
+			serverPacketConn.LocalAddr(),
+			http3.ConfigureTLSConfig(getTLSClientConfig()),
+			getQuicConfig(nil),
+		)
+		require.NoError(t, err)
+
+		rawServerConn := <-rawServerConnChan
+		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+		_, err = clientConn.AcceptUniStream(ctx)
+		cancel()
+		require.ErrorIs(t, err, context.DeadlineExceeded, "server sent SETTINGS before receiving peer SETTINGS")
+
+		rawClientConn := (&http3.Transport{
+			AdditionalSettings: map[uint64]uint64{peerSettingID: peerSettingValue},
+		}).NewRawClientConn(clientConn)
+
+		settingsStr, err := clientConn.AcceptUniStream(context.Background())
+		require.NoError(t, err)
+		go rawClientConn.HandleUnidirectionalStream(settingsStr)
+
+		peerSettings := <-selectorCalled
+		require.Equal(t, 1, selectorCalls)
+		require.EqualValues(t, peerSettingValue, peerSettings.Other[peerSettingID])
+		<-rawServerConn.ReceivedSettings()
+		<-rawServerConn.SettingsSent()
+		require.NoError(t, rawServerConn.SettingsSendError())
+		selected[localSettingID] = 0xdead
+		<-rawClientConn.ReceivedSettings()
+		require.EqualValues(t, localSettingValue, rawClientConn.Settings().Other[localSettingID])
+		require.NoError(t, clientConn.CloseWithError(0, ""))
+		require.NoError(t, <-errChan)
+	})
+}

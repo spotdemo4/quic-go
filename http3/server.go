@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"slices"
@@ -18,6 +19,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3/qlog"
 	"github.com/quic-go/quic-go/qlogwriter"
+	"github.com/quic-go/quic-go/quicvarint"
 )
 
 // NextProtoH3 is the ALPN protocol negotiated during the TLS handshake, for QUIC v1 and v2.
@@ -417,15 +419,67 @@ func (s *Server) removeListener(l *QUICListener) {
 	s.generateAltSvcHeader()
 }
 
+// RawServerConnOptions configures a raw HTTP/3 server connection.
+type RawServerConnOptions struct {
+	// SelectAdditionalSettings selects the additional SETTINGS to send based on the
+	// peer's SETTINGS. Reserved SETTINGS identifiers are omitted from the selector
+	// input. The selector is called synchronously while handling the peer's control
+	// stream and therefore must not block. Its result replaces AdditionalSettings for
+	// this connection and is cloned before use.
+	// It is invalid to return settings defined by RFC 9114 or RFC 9297, or keys and
+	// values that exceed the maximum QUIC variable-length integer.
+	SelectAdditionalSettings func(*Settings) (map[uint64]uint64, error)
+}
+
+func validateAdditionalSettings(settings map[uint64]uint64) error {
+	for id, value := range settings {
+		switch id {
+		case 0x1, // SETTINGS_QPACK_MAX_TABLE_CAPACITY
+			0x2, 0x3, 0x4, 0x5, // reserved HTTP/2 settings
+			settingMaxFieldSectionSize,
+			0x7, // SETTINGS_QPACK_BLOCKED_STREAMS
+			settingExtendedConnect,
+			settingDatagram:
+			return fmt.Errorf("setting %#x is managed by HTTP/3", id)
+		}
+		if id > quicvarint.Max {
+			return fmt.Errorf("setting ID %#x exceeds the maximum QUIC variable-length integer", id)
+		}
+		if value > quicvarint.Max {
+			return fmt.Errorf("setting %#x value %#x exceeds the maximum QUIC variable-length integer", id, value)
+		}
+	}
+	return nil
+}
+
+// NewRawServerConn creates a raw HTTP/3 server connection.
+// The server sends its SETTINGS immediately.
 func (s *Server) NewRawServerConn(conn *quic.Conn) (*RawServerConn, error) {
-	hconn, _, _, err := s.newRawServerConn(conn)
+	hconn, _, _, err := s.newRawServerConn(conn, nil)
 	if err != nil {
 		return nil, err
 	}
 	return hconn, nil
 }
 
-func (s *Server) newRawServerConn(conn *quic.Conn) (*RawServerConn, *quic.SendStream, qlogwriter.Recorder, error) {
+// NewRawServerConnWithOptions creates a raw HTTP/3 server connection using opts.
+// Unlike NewRawServerConn, it defers sending the server's SETTINGS until the peer's
+// SETTINGS have been parsed and SelectAdditionalSettings has returned successfully.
+func (s *Server) NewRawServerConnWithOptions(conn *quic.Conn, opts RawServerConnOptions) (*RawServerConn, error) {
+	if opts.SelectAdditionalSettings == nil {
+		return nil, errors.New("http3: SelectAdditionalSettings must not be nil")
+	}
+	hconn, _, _, err := s.newRawServerConn(conn, opts.SelectAdditionalSettings)
+	if err != nil {
+		return nil, err
+	}
+	return hconn, nil
+}
+
+func (s *Server) newRawServerConn(
+	conn *quic.Conn,
+	selectAdditionalSettings func(*Settings) (map[uint64]uint64, error),
+) (*RawServerConn, *quic.SendStream, qlogwriter.Recorder, error) {
 	var qlogger qlogwriter.Recorder
 	if qlogTrace := conn.QlogTrace(); qlogTrace != nil && qlogTrace.SupportsSchemas(qlog.EventSchema) {
 		qlogger = qlogTrace.AddProducer()
@@ -440,25 +494,58 @@ func (s *Server) newRawServerConn(conn *quic.Conn) (*RawServerConn, *quic.SendSt
 			panic("http3: ConnContext returned nil")
 		}
 	}
-	hconn := newRawServerConn(
+	maxHeaderBytes := s.maxHeaderBytes()
+	enableDatagrams := s.EnableDatagrams
+	var hconn *RawServerConn
+	var settingsHandler func(*Settings) error
+	if selectAdditionalSettings != nil {
+		settingsHandler = func(peerSettings *Settings) (err error) {
+			defer func() { hconn.completeSettingsSend(err) }()
+			additionalSettings, err := selectAdditionalSettings(peerSettings)
+			if err != nil {
+				return fmt.Errorf("selecting additional settings failed: %w", err)
+			}
+			additionalSettings = maps.Clone(additionalSettings)
+			if err := validateAdditionalSettings(additionalSettings); err != nil {
+				return fmt.Errorf("invalid additional settings: %w", err)
+			}
+			_, err = hconn.openControlStream(&settingsFrame{
+				MaxFieldSectionSize: int64(maxHeaderBytes),
+				Datagram:            enableDatagrams,
+				ExtendedConnect:     true,
+				Other:               additionalSettings,
+			})
+			if err != nil {
+				return fmt.Errorf("opening the control stream failed: %w", err)
+			}
+			return nil
+		}
+	}
+	hconn = newRawServerConn(
 		conn,
-		s.EnableDatagrams,
+		enableDatagrams,
 		s.IdleTimeout,
 		qlogger,
 		s.Logger,
 		connCtx,
 		s.Handler,
-		s.maxHeaderBytes(),
+		maxHeaderBytes,
+		settingsHandler,
 	)
+
+	if selectAdditionalSettings != nil {
+		return hconn, nil, qlogger, nil
+	}
 
 	// open the control stream and send a SETTINGS frame, it's also used to send a GOAWAY frame later
 	// when the server is gracefully closed
 	ctrlStr, err := hconn.openControlStream(&settingsFrame{
-		MaxFieldSectionSize: int64(s.maxHeaderBytes()),
-		Datagram:            s.EnableDatagrams,
+		MaxFieldSectionSize: int64(maxHeaderBytes),
+		Datagram:            enableDatagrams,
 		ExtendedConnect:     true,
 		Other:               s.AdditionalSettings,
 	})
+	hconn.completeSettingsSend(err)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("opening the control stream failed: %w", err)
 	}
@@ -468,7 +555,7 @@ func (s *Server) newRawServerConn(conn *quic.Conn) (*RawServerConn, *quic.SendSt
 // handleConn handles the HTTP/3 exchange on a QUIC connection.
 // It blocks until all HTTP handlers for all streams have returned.
 func (s *Server) handleConn(conn *quic.Conn) error {
-	hconn, ctrlStr, qlogger, err := s.newRawServerConn(conn)
+	hconn, ctrlStr, qlogger, err := s.newRawServerConn(conn, nil)
 	if err != nil {
 		return err
 	}

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"runtime"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/quic-go/qpack"
@@ -22,6 +23,10 @@ type RawServerConn struct {
 
 	idleTimeout time.Duration
 	idleTimer   *time.Timer
+
+	settingsSent     chan struct{}
+	settingsSendErr  error
+	settingsSendOnce sync.Once
 
 	serverContext  context.Context
 	requestHandler http.Handler
@@ -42,9 +47,11 @@ func newRawServerConn(
 	serverContext context.Context,
 	requestHandler http.Handler,
 	maxHeaderBytes int,
+	settingsHandler func(*Settings) error,
 ) *RawServerConn {
 	c := &RawServerConn{
 		idleTimeout:    idleTimeout,
+		settingsSent:   make(chan struct{}),
 		serverContext:  serverContext,
 		requestHandler: requestHandler,
 		maxHeaderBytes: maxHeaderBytes,
@@ -52,7 +59,7 @@ func newRawServerConn(
 		qlogger:        qlogger,
 		logger:         logger,
 	}
-	c.rawConn = *newRawConn(conn, enableDatagrams, c.onStreamsEmpty, nil, qlogger, logger)
+	c.rawConn = *newRawConn(conn, enableDatagrams, c.onStreamsEmpty, nil, settingsHandler, qlogger, logger)
 	if idleTimeout > 0 {
 		c.idleTimer = time.AfterFunc(idleTimeout, func() {
 			conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "idle timeout")
@@ -257,3 +264,25 @@ func (c *RawServerConn) rejectWithHeaderFieldsTooLarge(str *stateTrackingStream)
 func (c *RawServerConn) HandleUnidirectionalStream(str *quic.ReceiveStream) {
 	c.rawConn.handleUnidirectionalStream(str, true)
 }
+
+func (c *RawServerConn) completeSettingsSend(err error) {
+	c.settingsSendOnce.Do(func() {
+		c.settingsSendErr = err
+		close(c.settingsSent)
+	})
+}
+
+// ReceivedSettings returns a channel that is closed once the peer's SETTINGS frame was received.
+func (c *RawServerConn) ReceivedSettings() <-chan struct{} { return c.rawConn.ReceivedSettings() }
+
+// SettingsSent returns a channel that is closed once sending the server's SETTINGS
+// has either succeeded or failed. SettingsSendError reports the result.
+func (c *RawServerConn) SettingsSent() <-chan struct{} { return c.settingsSent }
+
+// SettingsSendError returns the error encountered sending the server's SETTINGS.
+// It is only valid to call this function after the channel returned by SettingsSent was closed.
+func (c *RawServerConn) SettingsSendError() error { return c.settingsSendErr }
+
+// Settings returns the settings received on this connection.
+// It is only valid to call this function after the channel returned by ReceivedSettings was closed.
+func (c *RawServerConn) Settings() *Settings { return c.rawConn.Settings() }

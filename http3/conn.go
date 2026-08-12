@@ -39,6 +39,7 @@ type rawConn struct {
 	rcvdQPACKEncoderStr atomic.Bool
 	rcvdQPACKDecoderStr atomic.Bool
 	controlStrHandler   func(*quic.ReceiveStream, *frameParser) // is called *after* the SETTINGS frame was parsed
+	settingsHandler     func(*Settings) error                   // is called after validation and before settings readiness is published
 
 	onStreamsEmpty func()
 
@@ -54,6 +55,7 @@ func newRawConn(
 	enableDatagrams bool,
 	onStreamsEmpty func(),
 	controlStrHandler func(*quic.ReceiveStream, *frameParser),
+	settingsHandler func(*Settings) error,
 	qlogger qlogwriter.Recorder,
 	logger *slog.Logger,
 ) *rawConn {
@@ -66,6 +68,7 @@ func newRawConn(
 		qlogger:           qlogger,
 		onStreamsEmpty:    onStreamsEmpty,
 		controlStrHandler: controlStrHandler,
+		settingsHandler:   settingsHandler,
 	}
 	if qlogger != nil {
 		context.AfterFunc(quicConn.Context(), c.closeQlogger)
@@ -202,6 +205,28 @@ func (c *rawConn) handleUnidirectionalStream(str *quic.ReceiveStream, isServer b
 	c.handleControlStream(str)
 }
 
+func isReservedSetting(id uint64) bool {
+	return id >= 0x21 && (id-0x21)%0x1f == 0
+}
+
+func cloneSettingsForHandler(settings *Settings) *Settings {
+	cloned := &Settings{
+		EnableDatagrams:       settings.EnableDatagrams,
+		EnableExtendedConnect: settings.EnableExtendedConnect,
+		Other:                 maps.Clone(settings.Other),
+	}
+	if settings.MaxFieldSectionSize != nil {
+		maxFieldSectionSize := *settings.MaxFieldSectionSize
+		cloned.MaxFieldSectionSize = &maxFieldSectionSize
+	}
+	for id := range cloned.Other {
+		if isReservedSetting(id) {
+			delete(cloned.Other, id)
+		}
+	}
+	return cloned
+}
+
 func (c *rawConn) handleControlStream(str *quic.ReceiveStream) {
 	fp := &frameParser{closeConn: c.conn.CloseWithError, r: str, streamID: str.StreamID()}
 	f, err := fp.ParseNext(c.qlogger)
@@ -219,11 +244,18 @@ func (c *rawConn) handleControlStream(str *quic.ReceiveStream) {
 		c.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeMissingSettings), "")
 		return
 	}
-	c.settings = &Settings{
+	settings := &Settings{
 		EnableDatagrams:       sf.Datagram,
 		EnableExtendedConnect: sf.ExtendedConnect,
 		Other:                 sf.Other,
 	}
+	if sf.MaxFieldSectionSize >= 0 {
+		maxFieldSectionSize := uint64(sf.MaxFieldSectionSize)
+		settings.MaxFieldSectionSize = &maxFieldSectionSize
+	}
+	settingsHandler := c.settingsHandler
+	c.settingsHandler = nil
+	c.settings = settings
 	close(c.receivedSettings)
 	if sf.Datagram {
 		// If datagram support was enabled on our side as well as on the server side,
@@ -233,6 +265,17 @@ func (c *rawConn) handleControlStream(str *quic.ReceiveStream) {
 			c.CloseWithError(quic.ApplicationErrorCode(ErrCodeSettingsError), "missing QUIC Datagram support")
 			return
 		}
+	}
+	if settingsHandler != nil {
+		if err := settingsHandler(cloneSettingsForHandler(settings)); err != nil {
+			if c.logger != nil {
+				c.logger.Debug("handling peer settings failed", "error", err)
+			}
+			c.CloseWithError(quic.ApplicationErrorCode(ErrCodeInternalError), "handling peer settings failed")
+			return
+		}
+	}
+	if sf.Datagram {
 		c.qloggerWG.Go(func() {
 			if err := c.receiveDatagrams(); err != nil {
 				if c.logger != nil {
