@@ -38,9 +38,9 @@ func (s *renoUndoState) Reset() {
 }
 
 type renoSender struct {
-	hybridSlowStart hybridSlowStart
-	rttStats        *utils.RTTStats
-	pacer           *pacer
+	hystart  hystart
+	rttStats *utils.RTTStats
+	pacer    *pacer
 
 	// Track the largest packet that has been sent.
 	largestSent protocol.PacketNumber
@@ -139,7 +139,7 @@ func (c *renoSender) OnPacketSent(
 		return
 	}
 	c.largestSent = pn
-	c.hybridSlowStart.OnPacketSent(pn)
+	c.hystart.OnPacketSent(pn)
 }
 
 func (c *renoSender) CanSend(bytesInFlight protocol.ByteCount) bool {
@@ -158,12 +158,11 @@ func (c *renoSender) GetCongestionWindow() protocol.ByteCount {
 	return c.congestionWindow
 }
 
+// MaybeExitSlowStart is called for every new RTT sample.
+// Slow start ends after HyStart++ has run Conservative Slow Start for a few rounds.
 func (c *renoSender) MaybeExitSlowStart() {
-	if c.inSlowStart() &&
-		c.hybridSlowStart.ShouldExitSlowStart(c.rttStats.LatestRTT(), c.rttStats.MinRTT(), c.congestionWindow/c.maxDatagramSize) {
-		// exit slow start
-		c.slowStartThreshold = c.congestionWindow
-		c.maybeQlogStateChange(qlog.CongestionStateCongestionAvoidance, "")
+	if c.inSlowStart() {
+		c.hystart.OnRTTSample(c.rttStats.LatestRTT())
 	}
 }
 
@@ -173,8 +172,9 @@ func (c *renoSender) OnPacketAcked(pn protocol.PacketNumber, ackedBytes, priorIn
 		return
 	}
 	c.maybeIncreaseCwnd(ackedBytes, priorInFlight)
-	if c.inSlowStart() {
-		c.hybridSlowStart.OnPacketAcked(pn)
+	if c.inSlowStart() && c.hystart.OnPacketAcked(pn) {
+		c.slowStartThreshold = c.congestionWindow
+		c.maybeQlogStateChange(qlog.CongestionStateCongestionAvoidance, "")
 	}
 }
 
@@ -261,7 +261,7 @@ func (c *renoSender) maybeIncreaseCwnd(ackedBytes, priorInFlight protocol.ByteCo
 		return
 	}
 	if c.inSlowStart() {
-		c.congestionWindow += ackedBytes
+		c.congestionWindow += ackedBytes / c.hystart.GrowthDivisor()
 		c.maybeQlogStateChange(qlog.CongestionStateSlowStart, "")
 		return
 	}

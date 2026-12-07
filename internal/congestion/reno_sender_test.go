@@ -28,6 +28,8 @@ type testRenoSender struct {
 	bytesInFlight protocol.ByteCount
 	nextPN        protocol.PacketNumber
 	largestAcked  protocol.PacketNumber
+	// the RTT sample taken for every ACK
+	rtt time.Duration
 }
 
 func newTestRenoSender() *testRenoSender {
@@ -35,6 +37,7 @@ func newTestRenoSender() *testRenoSender {
 	return &testRenoSender{
 		rttStats: &rttStats,
 		nextPN:   1,
+		rtt:      60 * time.Millisecond,
 		sender: newRenoSender(
 			&rttStats,
 			protocol.InitialPacketSize,
@@ -56,7 +59,7 @@ func (s *testRenoSender) SendAvailableSendWindow() int {
 }
 
 func (s *testRenoSender) AckNPackets(n int) {
-	s.rttStats.UpdateRTT(60*time.Millisecond, 0)
+	s.rttStats.UpdateRTT(s.rtt, 0)
 	s.sender.MaybeExitSlowStart()
 	for range n {
 		s.largestAcked++
@@ -183,6 +186,64 @@ func TestRenoSenderExponentialSlowStart(t *testing.T) {
 	cwnd := sender.sender.GetCongestionWindow()
 	require.Equal(t, defaultWindowTCP+maxDatagramSize*2*numberOfAcks, cwnd)
 	require.Equal(t, bandwidthFromDelta(cwnd, sender.rttStats.SmoothedRTT()), sender.sender.bandwidthEstimate())
+}
+
+func TestRenoSenderHyStart(t *testing.T) {
+	sender := newTestRenoSender()
+	// sends a full window, and acknowledges it one packet at a time
+	ackWindow := func() {
+		for range sender.SendAvailableSendWindow() {
+			sender.AckNPackets(1)
+		}
+	}
+
+	ackWindow()
+	ackWindow()
+	require.False(t, sender.sender.hystart.inCSS)
+
+	// The RTT increases, so slow start gives way to Conservative Slow Start.
+	sender.rtt = 80 * time.Millisecond
+	ackWindow()
+	require.True(t, sender.sender.hystart.inCSS)
+	require.True(t, sender.sender.inSlowStart())
+	// CSS grows the window by a quarter of the acknowledged bytes
+	sender.SendAvailableSendWindow()
+	cwnd := sender.sender.GetCongestionWindow()
+	sender.AckNPackets(1)
+	require.Equal(t, cwnd+maxDatagramSize/hystartCSSGrowthDiv, sender.sender.GetCongestionWindow())
+	for sender.bytesInFlight > 0 {
+		sender.AckNPackets(1)
+	}
+
+	// After a few rounds of CSS, the sender enters congestion avoidance.
+	var windows int
+	for sender.sender.inSlowStart() {
+		ackWindow()
+		windows++
+	}
+	require.Equal(t, hystartCSSRounds-1, windows)
+}
+
+func TestRenoSenderHyStartResumesSlowStart(t *testing.T) {
+	sender := newTestRenoSender()
+	ackWindow := func() {
+		for range sender.SendAvailableSendWindow() {
+			sender.AckNPackets(1)
+		}
+	}
+	ackWindow()
+	sender.rtt = 80 * time.Millisecond
+	ackWindow()
+	require.True(t, sender.sender.hystart.inCSS)
+	// The RTT falls below the RTT that triggered CSS, for example because a queue drained.
+	sender.rtt = 70 * time.Millisecond
+	ackWindow()
+	require.False(t, sender.sender.hystart.inCSS)
+	require.True(t, sender.sender.inSlowStart())
+	for range 10 {
+		ackWindow()
+	}
+	require.True(t, sender.sender.inSlowStart())
 }
 
 func TestRenoSenderSlowStartPacketLoss(t *testing.T) {
